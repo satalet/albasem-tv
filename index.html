@@ -13,7 +13,8 @@
     <meta name="theme-color" content="#0B0E14">
     <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;900&display=swap" rel="stylesheet">
     <!-- تم إزالة Tesseract لاعتماد محرك Gemini Vision السحابي -->
-    <script src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.2/Sortable.min.js"></script>
+    <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+    <script defer src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.2/Sortable.min.js"></script>
 
     <style>
         :root {
@@ -968,9 +969,9 @@
     }
 </style>
     <!-- مشغل ويب Artplayer و HLS -->
-    <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
-    <script src="https://cdn.jsdelivr.net/npm/mpegts.js@latest/dist/mpegts.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/artplayer/dist/artplayer.js"></script>
+    <script defer src="https://cdn.jsdelivr.net/npm/hls.js@1.6.13/dist/hls.min.js"></script>
+    <script defer src="https://cdn.jsdelivr.net/npm/mpegts.js@1.8.0/dist/mpegts.js"></script>
+    <script defer src="https://cdn.jsdelivr.net/npm/artplayer@5.3.0/dist/artplayer.js"></script>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#0B0E14">
     <meta name="apple-mobile-web-app-capable" content="yes">
@@ -1549,10 +1550,11 @@
             return;
         }
 
-        // 2. سحبة أفقية (يمين / يسار) لتقليب المحطات في البث المباشر
-        const isLiveMode = (typeof currentTab === 'undefined' || currentTab === 'live');
-        if (isLiveMode && dt < 750 && absX > 55 && absX > absY * 1.25) {
-            if (dx < 0) {
+        // 2. سحبة أفقية لتقليب البث المباشر أو للتنقل داخل الفيلم والحلقة
+        if (window.art && dt < 750 && absX > 55 && absX > absY * 1.25) {
+            if (!window.art.option.isLive) {
+                seekVodBy(dx > 0 ? 10 : -10);
+            } else if (dx < 0) {
                 window.showPlayerToast('⏭️ القناة التالية');
                 switchChannelByStep('next');
             } else {
@@ -1712,25 +1714,6 @@
     -webkit-touch-callout: none !important;
 }
 </style>
-
-<script>
-window.ADMIN_PIN = "2000";
-window.requireAdminAuth = function(actionName = "هذا الإجراء") {
-    if (sessionStorage.getItem("albasem_admin_session") === "unlocked") {
-        return true;
-    }
-    const pin = prompt("🔐 أدخل الرقم السري الخاص بالإدارة لتنفيذ " + actionName + ":");
-    if (pin && pin.trim() === "2000") {
-        sessionStorage.setItem("albasem_admin_session", "unlocked");
-        if (typeof showToast === "function") showToast("🔓 تم تفعيل وضع الإدارة لهذه الجلسة!");
-        return true;
-    }
-    alert("❌ الرقم السري غير صحيح! لا تملك صلاحية التعديل أو الترتيب.");
-    return false;
-};
-var requireAdminAuth = window.requireAdminAuth;
-var ADMIN_PIN = "2000";
-</script>
 
 <style id="albasem-v3-architecture-style">
 .portal-grid {
@@ -2423,7 +2406,7 @@ window.cleanChannelTitle = function(name) {
             const directTitle = urlParams.get('title') || 'مشاهدة فيلم';
             if (directPlay) {
                 setTimeout(() => {
-                    openWebPlayer(decodeURIComponent(directPlay), decodeURIComponent(directTitle));
+                    openWebPlayer(directPlay, directTitle);
                 }, 300);
             } else if (saved) {
                 loadAndParse();
@@ -2440,10 +2423,95 @@ window.cleanChannelTitle = function(name) {
             return hashArray.map(b => b.toString(16).padStart(2, "0")).join("");
         }
 
-        async function loadAndParse(forceReload = false) {
-            let url = document.getElementById("iptv_url").value.trim();
-            if (!url) return alert("يرجى إدخال الرابط أولاً!");
+        let activeCatalogRequest = null;
 
+        function beginCatalogRequest() {
+            activeCatalogRequest?.abort();
+            activeCatalogRequest = new AbortController();
+            return activeCatalogRequest;
+        }
+
+        async function readCatalogCache(url, suffixes, getData, signal) {
+            const cacheRequest = new AbortController();
+            const abortCache = () => cacheRequest.abort();
+            signal.addEventListener("abort", abortCache, { once: true });
+            const timer = setTimeout(abortCache, 1800);
+            try {
+                const hash = await computeUrlSha256(url);
+                for (const suffix of suffixes) {
+                    try {
+                        const response = await fetch(R2_PUBLIC_BASE + "/" + hash + "_" + suffix + ".json", {
+                            cache: "no-cache", signal: cacheRequest.signal
+                        });
+                        if (!response.ok) continue;
+                        const cached = await response.json();
+                        if (!cached.timestamp || Date.now() / 1000 - cached.timestamp >= 86400) continue;
+                        const data = getData(cached.data);
+                        if (data) return data;
+                    } catch {
+                        if (cacheRequest.signal.aborted) break;
+                    }
+                }
+                return null;
+            } catch {
+                return null;
+            } finally {
+                clearTimeout(timer);
+                signal.removeEventListener("abort", abortCache);
+            }
+        }
+
+        async function requestCatalog(url, sections, signal, updateProgress) {
+            let pollTimer;
+            const progress = new AbortController();
+
+            async function pollProgress() {
+                try {
+                    const response = await fetch(VPS_BASE + "/api/parse_progress?url=" + encodeURIComponent(url), {
+                        cache: "no-store", signal: progress.signal
+                    });
+                    if (response.ok) {
+                        const state = await response.json();
+                        if (state && !signal.aborted && !progress.signal.aborted) updateProgress(state);
+                    }
+                } catch {}
+                if (!progress.signal.aborted) pollTimer = setTimeout(pollProgress, 600);
+            }
+
+            pollTimer = setTimeout(pollProgress, 600);
+            try {
+                const response = await fetch(VPS_BASE + "/api/parse", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        url, fetch_live: sections.live, fetch_movies: sections.movies, fetch_series: sections.series
+                    }),
+                    signal
+                });
+                const result = await response.json().catch(() => null);
+                if (!response.ok || !result?.success || !result.data) {
+                    throw new Error(result?.message || "تعذر تحميل القائمة من السيرفر.");
+                }
+                return result.data;
+            } finally {
+                clearTimeout(pollTimer);
+                progress.abort();
+            }
+        }
+
+        async function loadAndParse(forceReload = false) {
+            const url = document.getElementById("iptv_url").value.trim();
+            if (!url) return alert("يرجى إدخال الرابط أولاً!");
+            const sections = {
+                live: document.getElementById("chk_fetch_live")?.checked ?? true,
+                movies: document.getElementById("chk_fetch_movies")?.checked ?? true,
+                series: document.getElementById("chk_fetch_series")?.checked ?? true
+            };
+            if (!Object.values(sections).some(Boolean)) {
+                return alert("يرجى تحديد قسم واحد على الأقل للسحب (محطات، أفلام، أو مسلسلات)!");
+            }
+
+            const request = beginCatalogRequest();
             localStorage.setItem("albasem_url", url);
             const btn = document.getElementById("btn_parse_trigger");
             const loader = document.getElementById("loader");
@@ -2454,168 +2522,66 @@ window.cleanChannelTitle = function(name) {
 
             btn.disabled = true;
             loader.style.display = "block";
+            loaderBar.style.width = "0%";
+            loaderStats.innerText = "";
+            loaderTimer.innerText = "0.0s";
+            stepText.innerText = forceReload ? "جاري جلب القائمة من السيرفر..." : "⚡ جاري فحص الكاش السحابي...";
             document.getElementById("items_container").innerHTML = "";
             window.userExplicitlySelectedAll = false;
             currentGroup = "all";
             rawData = { live: [], movies: [], series: [] };
-            ["live", "movies", "series"].forEach(k => {
-                const el = document.getElementById("count-" + k);
-                if (el) el.innerText = "0";
-            });
-            ["live", "movies", "series"].forEach(k => {
-                const el = document.getElementById("count-" + k);
-                if (el) el.innerText = "0";
-            });
+            updateCounts();
 
-            let startTime = Date.now();
-            let timerInterval = setInterval(() => {
-                let elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
-                loaderTimer.innerText = elapsed + "s";
-            }, 100);
-
-            // Pemeriksaan Cache Cloudflare R2 Langsung
-            const fLive = document.getElementById("chk_fetch_live") ? document.getElementById("chk_fetch_live").checked : true;
-            const fMovies = document.getElementById("chk_fetch_movies") ? document.getElementById("chk_fetch_movies").checked : true;
-            const fSeries = document.getElementById("chk_fetch_series") ? document.getElementById("chk_fetch_series").checked : true;
-
-            if (!forceReload) {
-                try {
-                    const uHash = await computeUrlSha256(url);
-                    const cacheKey = `${uHash}_${fLive ? 1 : 0}_${fMovies ? 1 : 0}_${fSeries ? 1 : 0}.json`;
-                    const r2CheckUrl = `${R2_PUBLIC_BASE}/${cacheKey}?_t=${Date.now()}`;
-                    stepText.innerText = "⚡ جاري فحص الكاش السحابي السريع (Cloudflare R2)...";
-                    
-                    const r2Res = await fetch(r2CheckUrl, { method: "GET" });
-                    if (r2Res.ok) {
-                        const r2Json = await r2Res.json();
-                        const currentEpoch = Math.floor(Date.now() / 1000);
-                        const isFresh = r2Json.timestamp && (currentEpoch - r2Json.timestamp < 86400);
-
-                        if (isFresh && r2Json.data) {
-                            clearInterval(timerInterval);
-                            loaderBar.style.width = "100%";
-                            stepText.innerText = "⚡ تم سحب البيانات فورياً من كاش Cloudflare R2 ⚡";
-                            
-                            const data = r2Json.data;
-                            ["live", "movies", "series"].forEach(tab => {
-                                (data[tab] || []).forEach(item => {
-                                    item.group = item.group || item.category || "عام";
-                                });
-                            });
-
-                            rawData = data;
-                            updateCounts();
-                            if (window.targetStartupGroup) {
-                    currentGroup = window.targetStartupGroup;
-                }
-                buildPackagesBar();
-                renderItems();
-                if (window.targetStartupGroup) {
-                    showToast(`🎁 تم فتح باقة: ${window.targetStartupGroup} ⚡`);
-                    setTimeout(() => {
-                        const activeChip = document.querySelector(".pkg-chip.active");
-                        if (activeChip) activeChip.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
-                    }, 250);
-                    window.targetStartupGroup = null;
-                }
-                            showToast("⚡ تم الفتح الفوري من الكاش السحابي R2 (0.2 ثانية) ⚡");
-                            if (window.checkAndApplyStartupActions) window.checkAndApplyStartupActions();
-                            // تم إيقاف الإضافة التلقائية بدون إذن صريح من الأدمن
-                            loader.style.display = "none";
-                            btn.disabled = false;
-                            return;
-                        }
-                    }
-                } catch(e) {
-                    console.log("R2 direct fetch bypass:", e);
-                }
-            }
-
-            let progressInterval = setInterval(async () => {
-                try {
-                    let pRes = await fetch("https://albasem-tv.duckdns.org/api/parse_progress?url=" + encodeURIComponent(url));
-                    let pData = await pRes.json();
-                    if (pData) {
-                        stepText.innerText = pData.step || "جاري جلب البيانات...";
-                        loaderBar.style.width = (pData.percent || 10) + "%";
-                        loaderStats.innerText = `📺 قنوات: ${pData.live || 0} | 🎬 أفلام: ${pData.vod || 0} | 🍿 مسلسلات: ${pData.series || 0}`;
-                    }
-                } catch(e) {}
-            }, 600);
+            const startTime = performance.now();
+            const timer = setInterval(() => {
+                loaderTimer.innerText = ((performance.now() - startTime) / 1000).toFixed(1) + "s";
+            }, 200);
 
             try {
-                const fLive = document.getElementById("chk_fetch_live") ? document.getElementById("chk_fetch_live").checked : true;
-                const fMovies = document.getElementById("chk_fetch_movies") ? document.getElementById("chk_fetch_movies").checked : true;
-                const fSeries = document.getElementById("chk_fetch_series") ? document.getElementById("chk_fetch_series").checked : true;
+                const suffix = Object.values(sections).map(Number).join("_");
+                const cached = !forceReload && await readCatalogCache(url, [suffix], data =>
+                    data && Object.keys(sections).every(tab => !sections[tab] || Array.isArray(data[tab])) ? data : null,
+                    request.signal);
+                if (request.signal.aborted) return false;
 
-                if (!fLive && !fMovies && !fSeries) {
-                    alert("يرجى تحديد قسم واحد على الأقل للسحب (محطات، أفلام، أو مسلسلات)!");
-                    btn.disabled = false;
-                    loader.style.display = "none";
-                    clearInterval(progressInterval);
-                    clearInterval(timerInterval);
-                    return;
-                }
-
-                const res = await fetch("https://albasem-tv.duckdns.org/api/parse", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({
-                        url: url,
-                        fetch_live: fLive,
-                        fetch_movies: fMovies,
-                        fetch_series: fSeries
-                    })
+                const data = cached || await requestCatalog(url, sections, request.signal, state => {
+                    stepText.innerText = state.step || "جاري جلب البيانات...";
+                    loaderBar.style.width = (state.percent || 10) + "%";
+                    loaderStats.innerText = `📺 قنوات: ${state.live || 0} | 🎬 أفلام: ${state.vod || 0} | 🍿 مسلسلات: ${state.series || 0}`;
                 });
-
-                clearInterval(progressInterval);
-                clearInterval(timerInterval);
-
-                let jsonRes;
-                try {
-                    jsonRes = await res.json();
-                } catch(e) {
-                    jsonRes = null;
-                }
-
-                if (!res.ok || (jsonRes && !jsonRes.success)) {
-                    const msg = (jsonRes && jsonRes.message) ? jsonRes.message : "تعذر الاتصال بالسيرفر أو انتهت المهلة.";
-                    throw new Error(msg);
-                }
+                if (request.signal.aborted) return false;
 
                 loaderBar.style.width = "100%";
-                stepText.innerText = "✨ تمت العملية بنجاح! جاري العرض...";
-
-                const data = jsonRes.data;
                 ["live", "movies", "series"].forEach(tab => {
-                    (data[tab] || []).forEach(item => {
-                        item.group = item.group || item.category || "عام";
-                    });
+                    rawData[tab] = Array.isArray(data[tab]) ? data[tab] : [];
+                    rawData[tab].forEach(item => { item.group = item.group || item.category || "عام"; });
                 });
-
-                rawData = data;
                 updateCounts();
-                if (window.targetStartupGroup) {
-                    currentGroup = window.targetStartupGroup;
-                }
+                if (window.targetStartupGroup) currentGroup = window.targetStartupGroup;
                 buildPackagesBar();
                 renderItems();
                 if (window.targetStartupGroup) {
                     showToast(`🎁 تم فتح باقة: ${window.targetStartupGroup} ⚡`);
                     setTimeout(() => {
-                        const activeChip = document.querySelector(".pkg-chip.active");
-                        if (activeChip) activeChip.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+                        document.querySelector(".pkg-chip.active")?.scrollIntoView({
+                            behavior: "smooth", inline: "center", block: "nearest"
+                        });
                     }, 250);
                     window.targetStartupGroup = null;
                 }
-                showToast("تم الفرز الخارق عبر محرك الـ VPS ⚡");
+                showToast(cached ? "⚡ تم تحميل القائمة من الكاش السحابي" : "✨ تم تحميل القائمة من السيرفر");
                 if (window.checkAndApplyStartupActions) window.checkAndApplyStartupActions();
-                // تم إيقاف الإضافة التلقائية بدون إذن صريح من الأدمن
-            } catch (err) {
-                alert("خطأ: " + err.message);
+                return true;
+            } catch (error) {
+                if (!request.signal.aborted) alert("خطأ: " + error.message);
+                return false;
             } finally {
-                loader.style.display = "none";
-                btn.disabled = false;
+                clearInterval(timer);
+                if (activeCatalogRequest === request) {
+                    activeCatalogRequest = null;
+                    loader.style.display = "none";
+                    btn.disabled = false;
+                }
             }
         }
 
@@ -2687,7 +2653,6 @@ window.cleanChannelTitle = function(name) {
 
         
         let adultUnlocked = false;
-        window.ADULT_PIN = localStorage.getItem("albasem_adult_pin") || "2000";
         const ADULT_REGEX = /(adult|xxx|\+18|18\+|porn|sex|erotic|for adults|بالممنوع|للكبار فقط)/i;
 
         function isItemAdult(item) {
@@ -2702,7 +2667,7 @@ window.cleanChannelTitle = function(name) {
             return list.filter(it => !isItemAdult(it));
         }
 
-        function toggleAdultLock() {
+        async function toggleAdultLock() {
             const btn = document.getElementById("btn_adult_lock");
             if (adultUnlocked) {
                 adultUnlocked = false;
@@ -2728,8 +2693,21 @@ window.cleanChannelTitle = function(name) {
                 }
                 showToast("🔒 تم تفعيل القفل العائلي وإخفاء المحتوى الخاص");
             } else {
+                if (btn?.disabled) return;
+                if (btn) btn.disabled = true;
+                let serverPin;
+                try {
+                    serverPin = await window.syncAdultPinFromServer();
+                } finally {
+                    if (btn) btn.disabled = false;
+                }
+                if (!serverPin) {
+                    showToast("⚠️ تعذّر جلب رمز القفل العائلي من السيرفر.");
+                    return;
+                }
+
                 const pin = prompt("🔞 أدخل الرقم السري لفتح القفل:");
-                if (pin && pin.trim() === String(window.ADULT_PIN || "2000")) {
+                if (pin && pin.trim() === serverPin) {
                     adultUnlocked = true;
                     if (btn) {
                         btn.innerText = "🔓 مفتوح";
@@ -3027,7 +3005,8 @@ window.cleanChannelTitle = function(name) {
 
                 window.activePlaylist = eps.map(e => ({
                     url: e.url,
-                    name: `${seriesTitle} - S${sNum} E${e.episode_num}`
+                    name: `${seriesTitle} - S${sNum} E${e.episode_num}`,
+                    type: "series"
                 }));
                 window.activePlayIndex = epIdx;
                 window.playingFromSeriesModal = true;
@@ -3036,7 +3015,7 @@ window.cleanChannelTitle = function(name) {
                 const sModal = document.getElementById("series_modal");
                 if (sModal) sModal.style.display = "flex";
 
-                openWebPlayer(ep.url, `${seriesTitle} - S${sNum} E${ep.episode_num}`);
+                openWebPlayer(ep.url, `${seriesTitle} - S${sNum} E${ep.episode_num}`, "series");
             };
             epList.appendChild(epRow);
         });
@@ -3167,10 +3146,7 @@ window.cleanChannelTitle = function(name) {
 
             displayList.forEach(st => {
                 const itemType = st._type || currentTab;
-                let streamUrl = st.url || "";
-                if (itemType === "live" && streamUrl.includes(".m3u8")) {
-                    streamUrl = streamUrl.replace(/\.m3u8(\?.*)?$/, ".ts$1");
-                }
+                const streamUrl = st.url || "";
 
                 const cleanHost = streamUrl.replace(/^https?:\/\//, "");
                 const scheme = streamUrl.startsWith("https://") ? "https" : "http";
@@ -3189,8 +3165,9 @@ window.cleanChannelTitle = function(name) {
                         openSeriesModal(st);
                     } else {
                         const playableList = list.filter(it => (it._type || currentTab) !== "series");
-                        window.activePlaylist = playableList.map(it => ({ url: it.url, name: it.name || "" }));
-                        openWebPlayer(st.url, st.name || "");
+                        window.activePlaylist = playableList.map(it => ({ url: it.url, name: it.name || "", type: it._type || currentTab }));
+                        window.activePlayIndex = playableList.indexOf(st);
+                        openWebPlayer(st.url, st.name || "", itemType);
                     }
                 };
 
@@ -3396,7 +3373,7 @@ function copyMPV(url) {
     </div>
 
     <script>
-    let art = null;
+    let activePlayback = null;
     
     function handlePosterPlay(el) {
         const stream = decodeURIComponent(el.getAttribute("data-stream") || "");
@@ -3409,35 +3386,37 @@ function copyMPV(url) {
     let currentStreamTitle = "";
 
     function onAudioTrackChange(audIdx) {
-        if (!currentRawStreamUrl || !window.art || audIdx === "") return;
-        if (audIdx === "default") {
-            showToast("⚡ العودة للصوت الافتراضي المباشر (تحكم كامل بالوقت)...");
-            let origUrl = currentRawStreamUrl;
-            if (origUrl.startsWith("http://")) {
-                origUrl = "https://albasem-tv.duckdns.org/proxy?url=" + encodeURIComponent(origUrl);
-            }
-            window.art.switchUrl(origUrl);
-            window.art.play();
-            return;
-        }
-        showToast("🔊 جاري تحويل مسار الصوت عبر السيرفر...");
-        const fixedUrl = "https://albasem-tv.duckdns.org/proxy_fix?aud=" + audIdx + "&url=" + encodeURIComponent(currentRawStreamUrl);
-        window.art.switchUrl(fixedUrl);
-        window.art.play();
+        const session = activePlayback;
+        if (!session || session.isLive || audIdx === "") return;
+        const endpoint = audIdx === "default" ? session.endpoints[0] : {
+            type: "native",
+            url: VPS_BASE + "/proxy_fix?aud=" + encodeURIComponent(audIdx) + "&url=" + encodeURIComponent(session.rawUrl)
+        };
+        showToast(audIdx === "default" ? "🔊 جاري العودة للصوت الافتراضي..." : "🔊 جاري تحويل مسار الصوت عبر السيرفر...");
+        startPlaybackSource(session, endpoint, {
+            resumeAt: session.player.currentTime,
+            autoplay: !session.player.video.paused
+        });
     }
 
     async function onSubTrackChange(subIdx) {
-        if (!window.art) return;
+        const session = activePlayback;
+        if (!session) return;
+        session.subtitleRequest?.abort();
         if (subIdx === "off") {
-            window.art.subtitle.show = false;
+            session.player.subtitle.show = false;
             showToast("💬 تم إيقاف الترجمة");
             return;
         }
+        const request = new AbortController();
+        session.subtitleRequest = request;
         showToast("⏳ جاري سحب وتركيب الترجمة المدمجة...");
         try {
-            const subApiUrl = "https://albasem-tv.duckdns.org/api/extract_sub?sub=" + subIdx + "&url=" + encodeURIComponent(currentRawStreamUrl);
-            const res = await fetch(subApiUrl);
+            const subApiUrl = VPS_BASE + "/api/extract_sub?sub=" + encodeURIComponent(subIdx) + "&url=" + encodeURIComponent(session.rawUrl);
+            const res = await fetch(subApiUrl, { signal: request.signal });
+            if (!res.ok) throw new Error("Subtitle request failed");
             const vttText = await res.text();
+            if (request.signal.aborted || activePlayback !== session) return;
 
             if (!vttText || vttText.trim().length < 15) {
                 showToast("⚠️ مسار الترجمة هذا فارغ أو قيد التحميل");
@@ -3448,37 +3427,41 @@ function copyMPV(url) {
             const blob = new Blob([vttText], { type: "text/vtt;charset=utf-8" });
             const localSubUrl = URL.createObjectURL(blob);
 
-            window.art.subtitle.url = localSubUrl;
-            window.art.subtitle.switch(localSubUrl, { name: "Embedded", type: "vtt" });
-            window.art.subtitle.show = true;
+            const previousUrl = session.subtitleUrl;
+            session.subtitleUrl = localSubUrl;
+            try {
+                await session.player.subtitle.switch(localSubUrl, { name: "Embedded", type: "vtt" });
+            } finally {
+                if (previousUrl) URL.revokeObjectURL(previousUrl);
+            }
+            if (request.signal.aborted || activePlayback !== session) return;
+            session.player.subtitle.show = true;
             showToast("✅ تم تفعيل الترجمة على الفيلم بنجاح!");
-        } catch (e) {
-            showToast("❌ تعذر تحميل الترجمة");
+        } catch {
+            if (!request.signal.aborted && activePlayback === session) showToast("❌ تعذر تحميل الترجمة");
         }
     }
 
-    async function probeEmbeddedTracks(rawUrl, isLive) {
+    async function probeEmbeddedTracks(session) {
         const ctrlBox = document.getElementById("media_tracks_controls");
         const audSel = document.getElementById("audio_track_select");
         const subSel = document.getElementById("sub_track_select");
         if (!ctrlBox || !audSel || !subSel) return;
-
-        if (isLive) {
-            ctrlBox.style.display = "none";
-            return;
-        }
 
         ctrlBox.style.display = "grid";
         audSel.innerHTML = '<option value="">⏳ فحص الصوت...</option>';
         subSel.innerHTML = '<option value="off">⏳ فحص الترجمة...</option>';
 
         try {
-            const res = await fetch("https://albasem-tv.duckdns.org/api/media_tracks", {
+            const res = await fetch(VPS_BASE + "/api/media_tracks", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ url: rawUrl })
+                body: JSON.stringify({ url: session.rawUrl }),
+                signal: session.controller.signal
             });
+            if (!res.ok) throw new Error("Media track request failed");
             const d = await res.json();
+            if (activePlayback !== session) return;
 
             // 1. تعبئة مسارات الصوت المدمجة
             audSel.innerHTML = '<option value="default">🔊 الصوت الافتراضي (سريع)</option>';
@@ -3502,7 +3485,7 @@ function copyMPV(url) {
                     opt.value = s.id;
                     opt.innerText = `💬 ${s.label}`;
                     subSel.appendChild(opt);
-                    if (s.lang.includes("ar") || s.label.toLowerCase().includes("arab") || s.label.includes("عرب")) {
+                    if (s.lang?.includes("ar") || s.label?.toLowerCase().includes("arab") || s.label?.includes("عرب")) {
                         arabSubId = String(s.id);
                     }
                 });
@@ -3514,7 +3497,8 @@ function copyMPV(url) {
             } else {
                 subSel.innerHTML = '<option value="off">💬 لا توجد ترجمة منفصلة</option>';
             }
-        } catch (e) {
+        } catch {
+            if (activePlayback !== session) return;
             audSel.innerHTML = '<option value="0">🔊 إصلاح الصوت (AAC)</option>';
             subSel.innerHTML = '<option value="off">💬 بدون ترجمة</option>';
         }
@@ -3535,9 +3519,9 @@ function playStepChannel(step) {
         if (!Array.isArray(window.activePlaylist) || window.activePlaylist.length === 0) {
             const visible = typeof getVisibleItems === "function" ? getVisibleItems(currentTab) : [];
             if (typeof currentGroup !== "undefined" && currentGroup !== "all") {
-                window.activePlaylist = visible.filter(i => (i.group || "عام") === currentGroup).map(i => ({ url: i.url, name: i.name || "" }));
+                window.activePlaylist = visible.filter(i => (i.group || "عام") === currentGroup).map(i => ({ url: i.url, name: i.name || "", type: currentTab }));
             } else {
-                window.activePlaylist = visible.map(i => ({ url: i.url, name: i.name || "" }));
+                window.activePlaylist = visible.map(i => ({ url: i.url, name: i.name || "", type: currentTab }));
             }
             window.activePlayIndex = window.activePlaylist.findIndex(i => i.url === currentRawStreamUrl);
         }
@@ -3556,160 +3540,427 @@ function playStepChannel(step) {
         const nextItem = window.activePlaylist[nextIdx];
         if (nextItem && nextItem.url) {
             showToast(`${step > 0 ? "⏭️ التالي:" : "⏮️ السابق:"} ${nextItem.name}`);
-            openWebPlayer(nextItem.url, nextItem.name);
+            openWebPlayer(nextItem.url, nextItem.name, nextItem.type || currentTab);
         }
     }
 
-    window.playerSessionId = 0;
-    window.playerRetryTimer = null;
+    function getStreamEndpoints(rawUrl, isLive) {
+        const original = new URL(rawUrl, location.href);
+        const proxy = new URL(VPS_BASE);
+        const proxiedSource = original.origin === proxy.origin && original.pathname === "/proxy"
+            ? original.searchParams.get("url") : null;
+        const media = proxiedSource ? new URL(proxiedSource) : original;
+        if (!["http:", "https:"].includes(media.protocol)) return [];
 
-    function resolveStreamEndpoint(rawUrl, isLive, forceTs = false) {
-        if (!rawUrl) return { url: "", type: "auto" };
-        let target = rawUrl.trim();
-
-        if (forceTs && target.includes(".m3u8")) {
-            target = target.replace(/\.m3u8(\?|$)/, ".ts$1");
-        } else if (!forceTs && isLive && target.includes(".ts")) {
-            target = target.replace(/\.ts(\?|$)/, ".m3u8$1");
+        function transportUrl(source) {
+            const target = new URL(source);
+            return target.protocol === "http:" && target.origin !== location.origin
+                ? VPS_BASE + "/proxy?url=" + encodeURIComponent(source) : source;
         }
+        const path = media.pathname.toLowerCase();
+        const knownNative = /\.(mp4|m4v|webm|mov|mkv|mp3|aac|ogg|ogv)$/.test(path);
+        const type = path.endsWith(".m3u8") ? "hls" : path.endsWith(".ts") ? "ts"
+            : isLive && !knownNative ? "hls" : "native";
+        const endpoints = [{ url: transportUrl(original.href), type }];
 
-        if (target.startsWith("http://")) {
-            const finalProxyUrl = "https://albasem-tv.duckdns.org/proxy?url=" + encodeURIComponent(target);
-            const sType = (target.includes(".ts") && !target.includes(".m3u8")) ? "ts" : (isLive || target.includes(".m3u8") ? "m3u8" : "auto");
-            return { url: finalProxyUrl, type: sType };
+        // Only known Xtream live routes have a predictable sibling format.
+        if (isLive && !proxiedSource && !media.search && !media.hash
+            && /^\/live\/[^/]+\/[^/]+\/\d+\.(ts|m3u8)$/i.test(media.pathname)) {
+            const alternateType = type === "hls" ? "ts" : "hls";
+            const extension = alternateType === "hls" ? ".m3u8" : ".ts";
+            endpoints.push({ url: transportUrl(media.href.replace(/\.(ts|m3u8)$/i, extension)), type: alternateType });
+        } else if (type === "hls" && isLive && !path.endsWith(".m3u8")) {
+            endpoints.push({ url: endpoints[0].url, type: "ts" });
         }
-
-        if (target.includes(".m3u8")) return { url: target, type: "m3u8" };
-        if (target.includes(".ts")) return { url: target, type: "ts" };
-        return { url: target, type: isLive ? "m3u8" : "auto" };
+        return endpoints;
     }
 
-    window._allHlsInstances = window._allHlsInstances || [];
-    window._allMpegtsInstances = window._allMpegtsInstances || [];
-
-    function killAllStreamEngines() {
-        while (window._allHlsInstances && window._allHlsInstances.length > 0) {
-            const inst = window._allHlsInstances.pop();
-            try { inst.stopLoad(); } catch(e){}
-            try { inst.detachMedia(); } catch(e){}
-            try { inst.destroy(); } catch(e){}
+    function seekablePosition(video, target) {
+        const ranges = video.seekable;
+        let position = null;
+        for (let index = 0; index < ranges.length; index++) {
+            const start = ranges.start(index);
+            const end = ranges.end(index);
+            if (end <= start) continue;
+            const nearest = Math.min(Math.max(target, start), end);
+            if (position === null || Math.abs(nearest - target) < Math.abs(position - target)) position = nearest;
         }
-        while (window._allMpegtsInstances && window._allMpegtsInstances.length > 0) {
-            const mp = window._allMpegtsInstances.pop();
-            try { mp.unload(); } catch(e){}
-            try { mp.detachMediaElement(); } catch(e){}
-            try { mp.destroy(); } catch(e){}
+        return position;
+    }
+
+    function seekVodTo(session, target, quiet = false) {
+        const video = session.player.video;
+        if (activePlayback !== session || !session.source || !Number.isFinite(target)) return false;
+        const position = seekablePosition(video, target);
+        if (position === null) {
+            if (!quiet) showToast("شريط الوقت لسه قيد التحميل، أو المصدر الحالي ما بدعم التنقّل.");
+            return false;
+        }
+        if (Math.abs(video.currentTime - position) < 0.05) return false;
+        video.currentTime = position;
+        return true;
+    }
+
+    function seekVodBy(seconds) {
+        const session = activePlayback;
+        if (!session || session.isLive) return;
+        window.showHudAndAutoHide(5000);
+        session.player.controls.show = true;
+        if (seekVodTo(session, session.player.video.currentTime + seconds)) {
+            window.showPlayerToast(seconds > 0 ? "⏩ تقديم 10 ثوانٍ" : "⏪ ترجيع 10 ثوانٍ");
+        }
+    }
+
+    function bindVodProgress(session) {
+        const player = session.player;
+        const bar = player.template.$player.querySelector(".art-control-progress");
+        if (!bar || !window.PointerEvent) return;
+
+        const options = { capture: true, signal: session.controller.signal };
+        let pointerId = null;
+        function fractionAt(event) {
+            const bounds = bar.getBoundingClientRect();
+            return bounds.width ? Math.min(1, Math.max(0, (event.clientX - bounds.left) / bounds.width)) : 0;
+        }
+        function preview(event) {
+            const fraction = fractionAt(event);
+            player.emit("setBar", "hover", fraction);
+            player.notice.show = Artplayer.utils.secondToTime(fraction * player.duration);
+            window.showHudAndAutoHide(6000);
+        }
+        function resetPreview() {
+            pointerId = null;
+            player.emit("setBar", "hover", 0);
+            player.notice.show = "";
+        }
+
+        bar.addEventListener("pointerdown", event => {
+            if (!event.isPrimary || event.button !== 0 || !player.duration) return;
+            event.preventDefault();
+            pointerId = event.pointerId;
+            bar.setPointerCapture(pointerId);
+            preview(event);
+        }, options);
+        bar.addEventListener("pointermove", event => {
+            if (event.pointerId === pointerId) preview(event);
+        }, options);
+        bar.addEventListener("pointerup", event => {
+            if (event.pointerId !== pointerId) return;
+            const target = fractionAt(event) * player.duration;
+            resetPreview();
+            seekVodTo(session, target);
+        }, options);
+        bar.addEventListener("lostpointercapture", resetPreview, options);
+        // Commit on release so a single drag does not keep opening media range requests.
+        for (const eventName of ["mousedown", "click", "touchstart", "touchmove"]) {
+            bar.addEventListener(eventName, event => event.stopImmediatePropagation(), options);
+        }
+    }
+
+    function stopPlaybackSource(session) {
+        const source = session.source;
+        if (!source) return;
+        session.source = null;
+        clearTimeout(source.watchdog);
+        clearTimeout(source.retryTimer);
+        clearTimeout(source.seekTimer);
+        const video = session.player.video;
+        source.listeners.forEach(([name, listener]) => video.removeEventListener(name, listener));
+        if (source.dispose) source.dispose();
+        video.pause();
+        if (video.hasAttribute("src")) {
+            video.removeAttribute("src");
+            video.load();
+        }
+    }
+
+    function setCompatibilityActive(session, active) {
+        if (session.compat === active) return;
+        session.compat = active;
+        const button = document.getElementById("btn_manual_compat_mode");
+        if (button) {
+            button.style.background = active ? "rgba(16, 185, 129, 0.25)" : "#1E293B";
+            button.style.borderColor = active ? "#10B981" : "#F59E0B";
+            button.style.color = active ? "#34D399" : "#FBBF24";
+            button.textContent = active ? "✅ توافق شغال" : "🔧 توافق";
+        }
+        if (!active) {
+            fetch(VPS_BASE + "/api/stop_fix?_t=" + Date.now(), { mode: "no-cors", keepalive: true }).catch(() => {});
         }
     }
 
     function destroyActivePlayerEngine() {
-        if (window._compatWatchTimer) { clearTimeout(window._compatWatchTimer); window._compatWatchTimer = null; }
-        if (window._isCompatModeActive) {
-            window._isCompatModeActive = false;
-            try { fetch("https://albasem-tv.duckdns.org/api/stop_fix?_t=" + Date.now(), { method: "GET", mode: "no-cors", keepalive: true }).catch(() => {}); } catch(e){}
-        }
-        const _cb = document.getElementById("btn_manual_compat_mode");
-        if (_cb) {
-            _cb.style.background = "#1E293B";
-            _cb.style.borderColor = "#F59E0B";
-            _cb.style.color = "#FBBF24";
-            _cb.innerHTML = "🔧 توافق";
-        }
-        window.playerSessionId = (window.playerSessionId || 0) + 1;
-        clearTimeout(window.playerRetryTimer);
-        window.playerRetryTimer = null;
-
-        killAllStreamEngines();
-
-        if (window.art) {
-            try {
-                if (window.art.hls) {
-                    window.art.hls.stopLoad();
-                    window.art.hls.detachMedia();
-                    window.art.hls.destroy();
-                    window.art.hls = null;
-                }
-            } catch(e){}
-            try {
-                if (window.art.mpegts) {
-                    window.art.mpegts.unload();
-                    window.art.mpegts.detachMediaElement();
-                    window.art.mpegts.destroy();
-                    window.art.mpegts = null;
-                }
-            } catch(e){}
-            try {
-                window.art.pause();
-                window.art.destroy(true);
-            } catch(e){}
-            window.art = null;
-        }
-
-        const container = document.getElementById("artplayer-container");
-        if (container) {
-            const vids = container.querySelectorAll("video");
-            vids.forEach(v => {
-                try {
-                    v.pause();
-                    v.removeAttribute("src");
-                    v.load();
-                    v.remove();
-                } catch(e){}
-            });
-            container.innerHTML = "";
-        }
+        const session = activePlayback;
+        activePlayback = null;
+        window.activateCompatModeManual = null;
+        if (!session) return;
+        session.controller.abort();
+        session.subtitleRequest?.abort();
+        clearTimeout(session.trackTimer);
+        stopPlaybackSource(session);
+        setCompatibilityActive(session, false);
+        session.player.destroy(true);
+        if (session.subtitleUrl) URL.revokeObjectURL(session.subtitleUrl);
+        window.art = null;
     }
 
-    function openWebPlayer(rawUrl, title) {
-        const pModalEl = document.getElementById("player_modal");
-        const wasClosed = !pModalEl || pModalEl.style.display === "none";
-        if (wasClosed) {
-            window.v3LastScrollInChannels = window.scrollY || 0;
+    function activatePlaybackCompatibility(session, manual = false) {
+        if (activePlayback !== session || !session.isLive || session.compat || session.compatAttempted) return;
+        session.compatAttempted = true;
+        setCompatibilityActive(session, true);
+        showToast(manual ? "🔧 جاري تشغيل وضع التوافق..." : "🔧 الترميز غير مدعوم، جاري تشغيل وضع التوافق...");
+        startPlaybackSource(session, {
+            type: "native",
+            url: VPS_BASE + "/proxy_fix?url=" + encodeURIComponent(session.rawUrl) + "&_t=" + Date.now()
+        });
+    }
+
+    function startPlaybackSource(session, endpoint, { retry = 0, resumeAt = 0, autoplay = true } = {}) {
+        if (activePlayback !== session) return;
+        stopPlaybackSource(session);
+        const player = session.player;
+        const video = player.video;
+        const source = { listeners: [], watchdog: null, retryTimer: null, seekTimer: null };
+        session.source = source;
+        const isCurrent = () => session.source === source;
+        const listen = (name, listener, options) => {
+            video.addEventListener(name, listener, options);
+            source.listeners.push([name, listener]);
+        };
+
+        let started = false;
+        let lastPosition = resumeAt;
+        let autoplayBlocked = false;
+        let failed = false;
+        let failureCount = retry;
+        let readySince = 0;
+        let mediaRecoveryUsed = false;
+        player.loading.show = true;
+
+        function play() {
+            if (!autoplay || !isCurrent() || failed || autoplayBlocked || !video.paused) return;
+            video.play().catch(error => {
+                if (!isCurrent() || failed || error.name !== "NotAllowedError") return;
+                video.muted = true;
+                video.play().catch(mutedError => {
+                    if (isCurrent() && mutedError.name === "NotAllowedError") {
+                        autoplayBlocked = true;
+                        clearTimeout(source.watchdog);
+                        player.loading.show = false;
+                        player.mask.show = true;
+                    }
+                });
+            });
         }
+
+        function fail(reason) {
+            if (!isCurrent() || failed) return;
+            failed = true;
+            clearTimeout(source.watchdog);
+            clearTimeout(source.seekTimer);
+            const endpointIndex = session.endpoints.indexOf(endpoint);
+            const nextEndpoint = endpointIndex >= 0 ? session.endpoints[endpointIndex + 1] : null;
+            if (nextEndpoint && !started && ["missing", "invalid", "format", "network"].includes(reason)) {
+                startPlaybackSource(session, nextEndpoint, { resumeAt: lastPosition, autoplay });
+                return;
+            }
+            if (reason === "format" && session.isLive && !session.compatAttempted) {
+                activatePlaybackCompatibility(session);
+                return;
+            }
+            const maxRetries = session.compat ? 0 : session.isLive ? 2 : 1;
+            if (reason === "network" && failureCount < maxRetries) {
+                const resumePlaying = session.isLive || (started ? !video.paused : autoplay);
+                showToast("🔄 جاري إعادة الاتصال بالبث...");
+                source.retryTimer = setTimeout(() => {
+                    startPlaybackSource(session, endpoint, {
+                        retry: failureCount + 1, resumeAt: lastPosition, autoplay: resumePlaying
+                    });
+                }, 700 * (failureCount + 1));
+                return;
+            }
+            stopPlaybackSource(session);
+            setCompatibilityActive(session, false);
+            // Allow a new manual compatibility attempt after an unsuccessful one.
+            if (session.isLive) session.compatAttempted = false;
+            player.loading.show = false;
+            player.mask.show = true;
+            showToast(reason === "denied" ? "⚠️ رابط البث رفض الاتصال. افحص صلاحية الرابط."
+                : "⚠️ تعذّر تشغيل البث. جرّب فتح الرابط مرة ثانية أو انتقل لقناة أخرى.");
+        }
+
+        function watchForStall() {
+            if (source.watchdog || failed || video.paused || video.seeking || autoplayBlocked) return;
+            source.watchdog = setTimeout(() => {
+                source.watchdog = null;
+                if (isCurrent() && !video.paused && !video.seeking) fail("network");
+            }, 10000);
+        }
+
+        function clearWatchdog() {
+            clearTimeout(source.watchdog);
+            source.watchdog = null;
+        }
+
+        listen("play", () => { autoplayBlocked = false; });
+        listen("playing", () => {
+            started = true;
+            readySince = performance.now();
+            clearWatchdog();
+        });
+        listen("timeupdate", () => {
+            if (!started || Math.abs(video.currentTime - lastPosition) < 0.08) return;
+            lastPosition = video.currentTime;
+            if (!video.seeking && video.readyState >= 3) clearWatchdog();
+            if (performance.now() - readySince > 12000) failureCount = 0;
+        });
+        listen("waiting", () => { if (started) watchForStall(); });
+        listen("stalled", () => { if (started && video.readyState < 3) watchForStall(); });
+        listen("pause", () => { if (started) clearWatchdog(); });
+        if (!session.isLive) {
+            listen("seeking", () => {
+                if (started) clearWatchdog();
+                lastPosition = video.currentTime;
+                clearTimeout(source.seekTimer);
+                source.seekTimer = setTimeout(() => {
+                    if (isCurrent() && video.seeking) fail("network");
+                }, 12000);
+            });
+            listen("seeked", () => {
+                lastPosition = video.currentTime;
+                clearTimeout(source.seekTimer);
+            });
+        }
+        listen("ended", () => { if (session.isLive) fail("network"); });
+        listen("error", () => {
+            if (!video.error) return;
+            if (endpoint.type === "hls" && source.dispose) return;
+            fail(video.error.code >= 3 ? "format" : "network");
+        });
+        listen("canplay", () => {
+            if (!session.isLive && resumeAt > 0) {
+                seekVodTo(session, resumeAt, true);
+            }
+            if (autoplay) play();
+            else clearWatchdog();
+        }, { once: true });
+        source.watchdog = setTimeout(() => {
+            if (isCurrent() && !started && !autoplayBlocked) fail("network");
+        }, session.compat ? 20000 : 12000);
+
+        if (endpoint.type === "hls" && window.Hls?.isSupported()) {
+            const hls = new Hls({
+                enableWorker: true,
+                startPosition: !session.isLive && resumeAt > 0 ? resumeAt : -1,
+                lowLatencyMode: false,
+                capLevelToPlayerSize: true,
+                liveSyncDurationCount: 3,
+                liveMaxLatencyDurationCount: 10,
+                backBufferLength: session.isLive ? 20 : 45,
+                maxBufferLength: 30,
+                maxMaxBufferLength: 60,
+                manifestLoadPolicy: playbackLoadPolicy(4500, 7000, 0),
+                playlistLoadPolicy: playbackLoadPolicy(4500, 7000, 1),
+                fragLoadPolicy: playbackLoadPolicy(6500, 10500, 1)
+            });
+            source.dispose = () => hls.destroy();
+            hls.on(Hls.Events.ERROR, (_event, data) => {
+                if (!isCurrent() || !data.fatal) return;
+                const status = data.response?.code;
+                if (status === 401 || status === 403) fail("denied");
+                else if (status === 404 || status === 410) {
+                    fail(!started && data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR ? "missing" : "network");
+                }
+                else if (data.details === Hls.ErrorDetails.MANIFEST_PARSING_ERROR) fail("invalid");
+                else if (data.details === Hls.ErrorDetails.MANIFEST_INCOMPATIBLE_CODECS_ERROR) fail("format");
+                else if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !mediaRecoveryUsed) {
+                    mediaRecoveryUsed = true;
+                    clearWatchdog();
+                    source.watchdog = setTimeout(() => fail("format"), 7000);
+                    listen("canplay", play, { once: true });
+                    hls.recoverMediaError();
+                } else {
+                    fail(data.type === Hls.ErrorTypes.MEDIA_ERROR ? "format" : "network");
+                }
+            });
+            hls.loadSource(endpoint.url);
+            hls.attachMedia(video);
+        } else if (endpoint.type === "ts" && window.mpegts?.isSupported()) {
+            const engine = mpegts.createPlayer({ type: "mse", isLive: session.isLive, url: endpoint.url }, {
+                enableWorker: true,
+                lazyLoad: !session.isLive,
+                autoCleanupSourceBuffer: true,
+                autoCleanupMaxBackwardDuration: 45,
+                autoCleanupMinBackwardDuration: 20,
+                stashInitialSize: 384 * 1024
+            });
+            source.dispose = () => engine.destroy();
+            engine.on(mpegts.Events.ERROR, (type, detail, info) => {
+                const status = info?.code;
+                if (status === 401 || status === 403) fail("denied");
+                else if (status === 404 || status === 410) fail("missing");
+                else if (type === mpegts.ErrorTypes.MEDIA_ERROR && detail !== mpegts.ErrorDetails.MEDIA_MSE_ERROR) fail("format");
+                else fail("network");
+            });
+            engine.attachMediaElement(video);
+            engine.load();
+        } else {
+            video.src = endpoint.url;
+        }
+        video.setAttribute("playsinline", "");
+    }
+
+    function playbackLoadPolicy(firstByteMs, totalMs, retries) {
+        const retry = retries ? { maxNumRetry: retries, retryDelayMs: 500, maxRetryDelayMs: 1000 } : null;
+        return { default: { maxTimeToFirstByteMs: firstByteMs, maxLoadTimeMs: totalMs, timeoutRetry: retry, errorRetry: retry } };
+    }
+
+    function openWebPlayer(rawUrl, title, itemType) {
+        rawUrl = typeof rawUrl === "string" ? rawUrl.trim() : "";
+        const isLive = itemType ? itemType === "live" : !/\/(movie|series)\//i.test(rawUrl)
+            && (/\/live\//i.test(rawUrl) || !/\.(mp4|webm|mkv|mov|m4v)([?#]|$)/i.test(rawUrl));
+        let endpoints;
+        try {
+            endpoints = rawUrl ? getStreamEndpoints(rawUrl, isLive) : [];
+        } catch {
+            endpoints = [];
+        }
+        if (!endpoints.length) {
+            showToast("⚠️ رابط التشغيل غير صالح.");
+            return false;
+        }
+        if (!window.Artplayer) {
+            showToast("⚠️ تعذّر تحميل المشغّل. حدّث الصفحة وأعد المحاولة.");
+            return false;
+        }
+
+        const modal = document.getElementById("player_modal");
+        const wasClosed = modal.style.display === "none";
+        if (wasClosed) window.v3LastScrollInChannels = window.scrollY || 0;
 
         destroyActivePlayerEngine();
-        const sessionId = window.playerSessionId;
         currentRawStreamUrl = rawUrl;
         currentStreamTitle = title;
-
-        const isMovieOrSeries = (typeof currentTab !== "undefined" && (currentTab === "movies" || currentTab === "series")) || 
-                                (rawUrl && (String(rawUrl).includes("/movie") || String(rawUrl).includes("/series/")));
-        const isLive = !isMovieOrSeries && ((typeof currentTab !== "undefined" && currentTab === "live") || (rawUrl && String(rawUrl).includes("/live/")));
-
-        const waPlayerBtn = document.getElementById("btn_player_wa");
-        if (waPlayerBtn) {
-            waPlayerBtn.style.display = "inline-flex";
+        if (window.activePlaylist[window.activePlayIndex]?.url !== rawUrl) {
+            window.activePlayIndex = window.activePlaylist.findIndex(item => item.url === rawUrl);
         }
-
+        document.getElementById("btn_player_wa").style.display = "inline-flex";
         document.getElementById("player_title").innerText = "🎬 " + title;
         if (typeof showSatSignalOsd === "function") showSatSignalOsd(title);
-
-        if (pModalEl) pModalEl.style.display = "flex";
+        modal.style.display = "flex";
         if (wasClosed) {
-            try { window.history.pushState({ albasemPlayerOpen: true }, "", window.location.href); } catch(e){}
+            try { window.history.pushState({ albasemPlayerOpen: true }, "", window.location.href); } catch {}
         }
 
-        const resolved = resolveStreamEndpoint(rawUrl, isLive, false);
-        const playerUrl = resolved.url;
-        const streamType = resolved.type;
-
-        probeEmbeddedTracks(rawUrl, isLive);
-
-        window.art = new Artplayer({
-            subtitle: {
-                style: {
-                    color: "#ffffff",
-                    fontSize: "22px",
-                    fontWeight: "bold",
-                    textShadow: "0 2px 4px rgba(0,0,0,0.9)"
-                }
-            },
+        const player = new Artplayer({
+            subtitle: { style: { color: "#ffffff", fontSize: "22px", fontWeight: "bold", textShadow: "0 2px 4px rgba(0,0,0,0.9)" } },
             container: "#artplayer-container",
-            url: playerUrl,
-            type: streamType,
-            title: title,
-            isLive: isLive,
-            autoplay: true,
+            // Each source is attached below so the playback session owns all retries.
+            url: "",
+            title,
+            isLive,
+            autoPlayback: false,
+            gesture: false,
             pip: true,
             fastForward: false,
             fullscreen: true,
@@ -3717,242 +3968,32 @@ function playStepChannel(step) {
             setting: true,
             playbackRate: !isLive,
             aspectRatio: true,
-            customType: {
-                m3u8: function(video, url, art) {
-                    if (Hls.isSupported()) {
-                        killAllStreamEngines();
-                        if (window._compatWatchTimer) { clearTimeout(window._compatWatchTimer); window._compatWatchTimer = null; }
-
-                        let origStreamUrl = (typeof rawUrl === "string" && rawUrl) ? rawUrl : url;
-                        try {
-                            const parsedU = new URL(url, location.href);
-                            if (parsedU.searchParams.get("url")) origStreamUrl = parsedU.searchParams.get("url");
-                        } catch(e){}
-
-                        const hls = new Hls({
-                            enableWorker: true,
-                            lowLatencyMode: false,
-                            progressive: false,
-                            startFragPrefetch: false,
-                            backBufferLength: 30,
-                            maxBufferLength: 30,
-                            maxMaxBufferLength: 60,
-                            liveSyncDurationCount: 1.2,
-                            liveMaxLatencyDurationCount: 10,
-                            manifestLoadingTimeOut: 8000,
-                            manifestLoadingMaxRetry: 12,
-                            levelLoadingTimeOut: 8000,
-                            levelLoadingMaxRetry: 12,
-                            fragLoadingTimeOut: 15000,
-                            fragLoadingMaxRetry: 8,
-                            manifestLoadingRetryDelay: 1000,
-                            levelLoadingRetryDelay: 1000,
-                            fragLoadingRetryDelay: 1000
-                        });
-                        window._allHlsInstances.push(hls);
-                        hls.loadSource(url);
-                        hls.attachMedia(video);
-                        art.hls = hls;
-
-                        let hasPlayedAnyFrag = false;
-                        let mediaRecoveries = 0;
-                        let netRetries = 0;
-                        let compatTriggered = false;
-
-                        const forcePlay = () => {
-                            if (sessionId !== window.playerSessionId) return;
-                            const pr = video.play();
-                            if (pr && typeof pr.catch === "function") {
-                                pr.catch(() => {
-                                    video.muted = true;
-                                    video.play().catch(() => {});
-                                });
-                            }
-                        };
-
-                        const triggerCompatMode = (reason) => {
-                            if (sessionId !== window.playerSessionId || compatTriggered) return;
-                            compatTriggered = true;
-                            if (window._compatWatchTimer) { clearTimeout(window._compatWatchTimer); window._compatWatchTimer = null; }
-                            try { hls.stopLoad(); hls.detachMedia(); hls.destroy(); } catch(e){}
-                            art.hls = null;
-                            killAllStreamEngines();
-
-                            window._isCompatModeActive = true;
-                            const fixUrl = "https://albasem-tv.duckdns.org/proxy_fix?url=" + encodeURIComponent(origStreamUrl) + "&_t=" + Date.now();
-                            video.src = fixUrl;
-                            video.load();
-                            forcePlay();
-
-                            const cb = document.getElementById("btn_manual_compat_mode");
-                            if (cb) {
-                                cb.style.background = "rgba(16, 185, 129, 0.25)";
-                                cb.style.borderColor = "#10B981";
-                                cb.style.color = "#34D399";
-                                cb.innerHTML = "✅ توافق شغال";
-                            }
-                            if (typeof showToast === "function") {
-                                showToast(reason === "manual"
-                                    ? "🔧 تم تفعيل وضع التوافق (إصلاح الصوت والصورة)..."
-                                    : "🔧 ترميز غير مدعوم بالمتصفح — تم تفعيل وضع التوافق تلقائياً...");
-                            }
-                        };
-
-                        window.activateCompatModeManual = () => triggerCompatMode("manual");
-
-                        video.addEventListener("playing", () => {
-                            if (video.videoWidth > 0 && window._compatWatchTimer) {
-                                clearTimeout(window._compatWatchTimer);
-                                window._compatWatchTimer = null;
-                            }
-                        }, { once: true });
-
-                        hls.on(Hls.Events.MANIFEST_PARSED, forcePlay);
-                        hls.once(Hls.Events.FRAG_BUFFERED, forcePlay);
-                        hls.on(Hls.Events.FRAG_LOADED, function() {
-                            hasPlayedAnyFrag = true;
-                            netRetries = 0;
-                            if (!compatTriggered && !window._compatWatchTimer && video.videoWidth === 0) {
-                                window._compatWatchTimer = setTimeout(() => {
-                                    if (sessionId !== window.playerSessionId || compatTriggered) return;
-                                    if (video.videoWidth === 0 || video.currentTime < 0.25) {
-                                        triggerCompatMode("blackscreen");
-                                    }
-                                }, 6000);
-                            }
-                        });
-
-                        hls.on(Hls.Events.ERROR, function(event, data) {
-                            if (sessionId !== window.playerSessionId || compatTriggered) return;
-                            if (data.fatal) {
-                                if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-                                    if (hasPlayedAnyFrag || netRetries < 3) {
-                                        netRetries++;
-                                        setTimeout(() => {
-                                            if (sessionId === window.playerSessionId && art.hls) {
-                                                art.hls.startLoad();
-                                            }
-                                        }, 1000);
-                                    } else if (isLive && mpegts.isSupported()) {
-                                        try { hls.destroy(); art.hls = null; } catch(e){}
-                                        const tsResolved = resolveStreamEndpoint(rawUrl, true, true);
-                                        if (art.option && art.option.customType && art.option.customType.ts) {
-                                            art.option.customType.ts(video, tsResolved.url, art);
-                                        }
-                                    }
-                                } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-                                    mediaRecoveries++;
-                                    if (mediaRecoveries >= 2) {
-                                        triggerCompatMode("codec");
-                                    } else {
-                                        hls.recoverMediaError();
-                                    }
-                                } else {
-                                    setTimeout(() => {
-                                        if (sessionId === window.playerSessionId && art.hls) {
-                                            art.hls.startLoad();
-                                        }
-                                    }, 1000);
-                                }
-                            }
-                        });
-                    } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
-                        video.src = url;
-                    }
-                },
-                ts: function(video, url, art) {
-                    if (mpegts.isSupported()) {
-                        let retryCount = 0;
-                        const maxRetries = 5;
-
-                        function startStream() {
-                            if (sessionId !== window.playerSessionId) return;
-                            if (art.mpegts) {
-                                try {
-                                    art.mpegts.unload();
-                                    art.mpegts.detachMediaElement();
-                                    art.mpegts.destroy();
-                                } catch(e){}
-                                art.mpegts = null;
-                            }
-                            const player = mpegts.createPlayer({
-                                type: "mse",
-                                isLive: true,
-                                url: url
-                            }, {
-                                enableWorker: true,
-                                lazyLoad: false,
-                                liveBufferLatencyChasing: false,
-                                autoCleanupSourceBuffer: true,
-                                autoCleanupMaxBackwardDuration: 60,
-                                autoCleanupMinBackwardDuration: 30,
-                                stashInitialSize: 393216
-                            });
-                            player.attachMediaElement(video);
-                            player.load();
-                            player.play().catch(()=>{});
-                            art.mpegts = player;
-                            if (window._allMpegtsInstances) window._allMpegtsInstances.push(player);
-
-                            player.on(mpegts.Events.ERROR, function() {
-                                if (sessionId !== window.playerSessionId) return;
-                                scheduleReconnect();
-                            });
-                        }
-
-                        function scheduleReconnect() {
-                            if (sessionId !== window.playerSessionId || retryCount >= maxRetries) return;
-                            clearTimeout(window.playerRetryTimer);
-                            const delay = Math.min(1000 * Math.pow(1.8, retryCount), 8000);
-                            retryCount++;
-                            window.playerRetryTimer = setTimeout(() => {
-                                if (sessionId === window.playerSessionId) startStream();
-                            }, delay);
-                        }
-
-                        video.addEventListener("ended", scheduleReconnect);
-                        startStream();
-                    } else {
-                        video.src = url;
-                    }
-                }
-            },
+            cssVar: { "--art-progress-height": "12px" },
+            moreVideoAttr: { preload: "auto", playsInline: true }
         });
+        // The session owns media error handling and recovery.
+        player.off("video:error");
+        const session = { rawUrl, endpoints, isLive, player, controller: new AbortController(), compat: false, compatAttempted: false };
+        window.art = player;
+        activePlayback = session;
+        window.activateCompatModeManual = isLive ? () => activatePlaybackCompatibility(session, true) : null;
+        startPlaybackSource(session, endpoints[0]);
 
-        if (!isLive && window.art) {
-            let lastValidTime = 0;
-            let isHealing = false;
-
-            window.art.on("video:timeupdate", () => {
-                if (sessionId === window.playerSessionId && window.art && window.art.currentTime > 2 && !isHealing) {
-                    lastValidTime = window.art.currentTime;
+        const controls = document.getElementById("media_tracks_controls");
+        if (controls) controls.style.display = "none";
+        if (!isLive) {
+            bindVodProgress(session);
+            const findTracks = () => {
+                clearTimeout(session.trackTimer);
+                if (!session.tracksRequested && activePlayback === session) {
+                    session.tracksRequested = true;
+                    probeEmbeddedTracks(session);
                 }
-            });
-
-            function resumePlayback() {
-                if (sessionId !== window.playerSessionId || isHealing || !window.art) return;
-                isHealing = true;
-                const targetTime = lastValidTime;
-                showToast("⚡ جاري استئناف الفيلم بطلب نظيف...");
-                
-                const v = window.art.video;
-                v.src = playerUrl + (playerUrl.includes("?") ? "&" : "?") + "_t=" + Date.now();
-                v.load();
-                
-                const handler = () => {
-                    v.removeEventListener("canplay", handler);
-                    if (sessionId !== window.playerSessionId) return;
-                    if (targetTime > 3) {
-                        v.currentTime = targetTime;
-                    }
-                    v.play().catch(()=>{});
-                    setTimeout(() => { isHealing = false; }, 800);
-                };
-                v.addEventListener("canplay", handler);
-            }
-
-            window.art.on("error", resumePlayback);
+            };
+            player.video.addEventListener("playing", findTracks, { once: true, signal: session.controller.signal });
+            session.trackTimer = setTimeout(findTracks, 6000);
         }
+        return true;
     }
 
     function closeWebPlayer() {
@@ -4025,18 +4066,14 @@ function playStepChannel(step) {
 
     window.setAsDefaultServer = async function(encodedUrl) {
         const targetUrl = decodeURIComponent(encodedUrl).trim();
-        const isAlreadyDefault = (window.cloudDefaultServerUrl === targetUrl);
-
-        const pin = prompt(isAlreadyDefault
-            ? "🔐 أدخل الرقم السري لإلغاء اعتماد هذا السيرفر كأساسي:"
-            : "🔐 أدخل الرقم السري لاعتماد هذا السيرفر كأساسي للتطبيق (ينزل تلقائياً للكل):");
-
-        if (pin === null) return;
-        if (pin.trim() !== ADMIN_PIN) {
-            alert("❌ الرقم السري غير صحيح!");
+        const token = localStorage.getItem("albasem_admin_token");
+        if (!token) {
+            window.openAdminLoginModal();
             return;
         }
+        if (!await window.verifySavedAdminToken(token, false)) return;
 
+        const isAlreadyDefault = (window.cloudDefaultServerUrl === targetUrl);
         if (isAlreadyDefault) {
             window.cloudDefaultServerUrl = "";
             await syncCloudOrderAndDefault();
@@ -4712,9 +4749,7 @@ function toggleLinksHub() {
     <script>
     if ("serviceWorker" in navigator) {
         window.addEventListener("load", () => {
-            navigator.serviceWorker.register("./sw.js").then(reg => {
-                reg.update();
-            }).catch(err => console.warn("SW Register:", err));
+            navigator.serviceWorker.register("./sw.js").catch(err => console.warn("SW Register:", err));
         });
     }
     </script>
@@ -4736,25 +4771,31 @@ function toggleLinksHub() {
 
     <script>
     // ==========================================
-    // 🎮 1. أزرار الريموت والكيبورد (فوق/تحت = صوت، يمين/يسار = تقليب)
+    // 🎮 1. أزرار الريموت والكيبورد داخل المشغل
     // ==========================================
     window.addEventListener("keydown", function(e) {
         const playerModal = document.getElementById("player_modal");
-        if (!playerModal || playerModal.style.display !== "flex") return;
+        if (!activePlayback || playerModal?.style.display !== "flex") return;
+        if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey
+            || e.target.closest?.("input, textarea, select, [contenteditable]")) return;
 
-        // يمين / يسار = تقليب المحطات أو الحلقات (Channel +/-)
-        if (["ArrowRight", "MediaTrackNext"].includes(e.key)) {
+        const { key } = e;
+        const skipKey = key === "MediaFastForward" || key === "MediaRewind";
+        if (key === "ArrowRight" || key === "ArrowLeft" || key === "MediaTrackNext" || key === "MediaTrackPrevious"
+            || (skipKey && !activePlayback.isLive)) {
             e.preventDefault();
-            playStepChannel(1);
-        }
-        if (["ArrowLeft", "MediaTrackPrevious"].includes(e.key)) {
-            e.preventDefault();
-            playStepChannel(-1);
+            e.stopPropagation();
+            const direction = ["ArrowRight", "MediaTrackNext", "MediaFastForward"].includes(key) ? 1 : -1;
+            const trackKey = key === "MediaTrackNext" || key === "MediaTrackPrevious";
+            if (activePlayback.isLive || trackKey) playStepChannel(direction);
+            else if (!e.repeat) seekVodBy(10 * direction);
+            return;
         }
 
         // فوق / تحت = رفع وخفض الصوت (Volume +/-)
         if (["ArrowUp", "AudioVolumeUp"].includes(e.key)) {
             e.preventDefault();
+            e.stopPropagation();
             if (window.art) {
                 window.art.volume = Math.min(1, window.art.volume + 0.1);
                 showToast(`🔊 الصوت: ${Math.round(window.art.volume * 100)}%`);
@@ -4762,12 +4803,13 @@ function toggleLinksHub() {
         }
         if (["ArrowDown", "AudioVolumeDown"].includes(e.key)) {
             e.preventDefault();
+            e.stopPropagation();
             if (window.art) {
                 window.art.volume = Math.max(0, window.art.volume - 0.1);
                 showToast(`🔉 الصوت: ${Math.round(window.art.volume * 100)}%`);
             }
         }
-    });
+    }, true);
 
     // ==========================================
     // 🔙 2. نظام الرجوع الصارم للجوال (يمنع الخروج العشوائي تماماً)
@@ -5829,22 +5871,7 @@ window.updatePackageShareButton = window.updatePackageShareBtn;
     window.v3LastScrollInPackages = 0;
     window.v3LoadedSections = { url: "", live: false, movies: false, series: false };
 
-    try {
-        const savedVer = localStorage.getItem("albasem_version_tag");
-        if (savedVer !== window.ALBASEM_VERSION) {
-            localStorage.setItem("albasem_version_tag", window.ALBASEM_VERSION);
-            if ("caches" in window) {
-                caches.keys().then(names => {
-                    for (let name of names) caches.delete(name);
-                });
-            }
-            if ("serviceWorker" in navigator) {
-                navigator.serviceWorker.getRegistrations().then(regs => {
-                    for (let reg of regs) reg.update();
-                });
-            }
-        }
-    } catch (e) {}
+    try { localStorage.setItem("albasem_version_tag", window.ALBASEM_VERSION); } catch {}
 
     function getFallbackIconForPackage(grpName, tab) {
         const s = String(grpName || "").toLowerCase();
@@ -6207,138 +6234,71 @@ window.updatePackageShareButton = window.updatePackageShareBtn;
         const hasDataNow = Array.isArray(rawData[tab]) && rawData[tab].length > 0;
 
         if (!hasDataNow && !window.v3LoadedSections[tab]) {
-            const chkMap = {
-                live: "chk_fetch_live",
-                movies: "chk_fetch_movies",
-                series: "chk_fetch_series"
-            };
-            const targetChk = document.getElementById(chkMap[tab]);
-            
-
-            const preservedData = {
-                live: Array.isArray(rawData.live) ? [...rawData.live] : [],
-                movies: Array.isArray(rawData.movies) ? [...rawData.movies] : [],
-                series: Array.isArray(rawData.series) ? [...rawData.series] : []
-            };
-
-            const tabAr = tab === "movies" ? "🎬 الأفلام" : (tab === "series" ? "🍿 المسلسلات" : "📺 المحطات");
+            const tabAr = tab === "movies" ? "🎬 الأفلام" : tab === "series" ? "🍿 المسلسلات" : "📺 المحطات";
             showToast(`⚡ جاري الفرز التلقائي لقسم ${tabAr} لأول مرة...`);
 
-            await window.fetchSingleSectionSmart(url, tab, preservedData);
-            window.v3LoadedSections[tab] = true;
+            await window.fetchSingleSectionSmart(url, tab);
+            if (activeCatalogRequest || currentTab !== tab) return;
         }
 
         buildPackagesBar();
         renderItems();
     };
 
-    window.fetchSingleSectionSmart = async function(url, targetTab, preservedData) {
+    window.fetchSingleSectionSmart = async function(url, targetTab) {
+        const request = beginCatalogRequest();
         const btn = document.getElementById("btn_parse_trigger");
         const loader = document.getElementById("loader");
         const stepText = document.getElementById("loader_step_text");
         const loaderBar = document.getElementById("loader_bar");
         const loaderTimer = document.getElementById("loader_timer");
-        const loaderStats = document.getElementById("loader_stats");
 
-        if (btn) btn.disabled = true;
-        if (loader) loader.style.display = "block";
+        btn.disabled = true;
+        loader.style.display = "block";
+        stepText.innerText = "⚡ جاري فحص الكاش السحابي...";
+        loaderBar.style.width = "0%";
+        loaderTimer.innerText = "0.0s";
+        document.getElementById("loader_stats").innerText = "";
         document.getElementById("items_container").innerHTML = "";
 
-        let startTime = Date.now();
-        let timerInterval = setInterval(() => {
-            if (loaderTimer) loaderTimer.innerText = ((Date.now() - startTime) / 1000).toFixed(1) + "s";
-        }, 100);
+        const startTime = performance.now();
+        const timer = setInterval(() => {
+            loaderTimer.innerText = ((performance.now() - startTime) / 1000).toFixed(1) + "s";
+        }, 200);
 
-        const fLive = (targetTab === "live");
-        const fMovies = (targetTab === "movies");
-        const fSeries = (targetTab === "series");
-
+        const sections = { live: targetTab === "live", movies: targetTab === "movies", series: targetTab === "series" };
         try {
-            const uHash = await computeUrlSha256(url);
-            const candidateKeys = [
-                `${uHash}_${fLive ? 1 : 0}_${fMovies ? 1 : 0}_${fSeries ? 1 : 0}.json`,
-                `${uHash}_1_1_1.json`
-            ];
-
-            for (const cKey of candidateKeys) {
-                try {
-                    const r2Res = await fetch(`${R2_PUBLIC_BASE}/${cKey}?_t=${Date.now()}`);
-                    if (r2Res.ok) {
-                        const r2Json = await r2Res.json();
-                        if (r2Json && r2Json.data && Array.isArray(r2Json.data[targetTab]) && r2Json.data[targetTab].length > 0) {
-                            clearInterval(timerInterval);
-                            if (loaderBar) loaderBar.style.width = "100%";
-                            ["live", "movies", "series"].forEach(t => {
-                                if (Array.isArray(r2Json.data[t]) && r2Json.data[t].length > 0) {
-                                    r2Json.data[t].forEach(it => { it.group = it.group || it.category || "عام"; });
-                                    rawData[t] = r2Json.data[t];
-                                    window.v3LoadedSections[t] = true;
-                                } else if (preservedData[t] && preservedData[t].length > 0) {
-                                    rawData[t] = preservedData[t];
-                                }
-                            });
-                            updateCounts();
-                            if (loader) loader.style.display = "none";
-                            if (btn) btn.disabled = false;
-                            showToast("⚡ تم سحب باقات القسم من الكاش السحابي R2!");
-                            return;
-                        }
-                    }
-                } catch (e) {}
-            }
-
-            let progressInterval = setInterval(async () => {
-                try {
-                    let pRes = await fetch("https://albasem-tv.duckdns.org/api/parse_progress?url=" + encodeURIComponent(url));
-                    let pData = await pRes.json();
-                    if (pData) {
-                        if (stepText) stepText.innerText = pData.step || "جاري فرز باقات القسم...";
-                        if (loaderBar) loaderBar.style.width = (pData.percent || 20) + "%";
-                        if (loaderStats) loaderStats.innerText = `📺 قنوات: ${pData.live || 0} | 🎬 أفلام: ${pData.vod || 0} | 🍿 مسلسلات: ${pData.series || 0}`;
-                    }
-                } catch (e) {}
-            }, 600);
-
-            const res = await fetch("https://albasem-tv.duckdns.org/api/parse", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                    url: url,
-                    fetch_live: fLive,
-                    fetch_movies: fMovies,
-                    fetch_series: fSeries
-                })
+            const suffix = Object.values(sections).map(Number).join("_");
+            const cached = await readCatalogCache(url, [suffix, "1_1_1"], data =>
+                Array.isArray(data?.[targetTab]) && data[targetTab].length ? data : null, request.signal);
+            if (request.signal.aborted) return false;
+            const data = cached || await requestCatalog(url, sections, request.signal, state => {
+                stepText.innerText = state.step || "جاري فرز باقات القسم...";
+                loaderBar.style.width = (state.percent || 20) + "%";
             });
+            if (request.signal.aborted) return false;
 
-            clearInterval(progressInterval);
-            clearInterval(timerInterval);
-
-            const jsonRes = await res.json();
-            if (res.ok && jsonRes && jsonRes.success && jsonRes.data) {
-                ["live", "movies", "series"].forEach(t => {
-                    if (Array.isArray(jsonRes.data[t]) && jsonRes.data[t].length > 0) {
-                        jsonRes.data[t].forEach(it => { it.group = it.group || it.category || "عام"; });
-                        rawData[t] = jsonRes.data[t];
-                        window.v3LoadedSections[t] = true;
-                    } else if (preservedData[t] && preservedData[t].length > 0) {
-                        rawData[t] = preservedData[t];
-                    }
-                });
-                updateCounts();
-                showToast("✨ تم فرز وتجهيز باقات القسم بنجاح!");
-            } else {
-                rawData = preservedData;
-                updateCounts();
-                alert((jsonRes && jsonRes.message) ? jsonRes.message : "تعذر جلب بيانات هذا القسم.");
-            }
-        } catch (err) {
-            clearInterval(timerInterval);
-            rawData = preservedData;
+            ["live", "movies", "series"].forEach(tab => {
+                if (Array.isArray(data[tab]) && data[tab].length) {
+                    data[tab].forEach(item => { item.group = item.group || item.category || "عام"; });
+                    rawData[tab] = data[tab];
+                    window.v3LoadedSections[tab] = true;
+                }
+            });
+            window.v3LoadedSections[targetTab] = true;
             updateCounts();
-            alert("خطأ أثناء فرز القسم: " + err.message);
+            showToast(cached ? "⚡ تم تحميل باقات القسم من الكاش السحابي" : "✨ تم فرز وتجهيز باقات القسم بنجاح!");
+            return true;
+        } catch (error) {
+            if (!request.signal.aborted) alert("خطأ أثناء فرز القسم: " + error.message);
+            return false;
         } finally {
-            if (loader) loader.style.display = "none";
-            if (btn) btn.disabled = false;
+            clearInterval(timer);
+            if (activeCatalogRequest === request) {
+                activeCatalogRequest = null;
+                loader.style.display = "none";
+                btn.disabled = false;
+            }
         }
     };
 
@@ -6348,7 +6308,7 @@ window.updatePackageShareButton = window.updatePackageShareBtn;
         const sharedGrp = urlParams.get("group") || window.targetStartupGroup || window.autoLaunchGroup;
         window.v3ViewMode = sharedGrp ? "channels" : "packages";
 
-        await origLoadAndParse(forceReload);
+        if (!await origLoadAndParse(forceReload)) return;
 
         const curUrl = (document.getElementById("iptv_url")?.value || "").trim();
         window.v3LoadedSections = {
@@ -6357,7 +6317,6 @@ window.updatePackageShareButton = window.updatePackageShareBtn;
             movies: Array.isArray(rawData.movies) && rawData.movies.length > 0,
             series: Array.isArray(rawData.series) && rawData.series.length > 0
         };
-        renderItems();
     };
 
     window.addEventListener("DOMContentLoaded", () => {
@@ -7159,7 +7118,7 @@ input:-webkit-autofill:focus {
             <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
                 <h3 style="color:#FFB703; font-size:16px; margin:0;">🎟️ لوحة إدارة كودات المشتركين (10 أرقام)</h3>
                 <button type="button" onclick="window.openChangePassModal()" style="background:rgba(56,189,248,0.15); border:1px solid #38BDF8; color:#38BDF8; border-radius:7px; padding:4px 10px; font-size:11.5px; font-weight:bold; cursor:pointer;">🔑 تغيير باسورد الإدارة</button>
-                <button type="button" id="btn_change_adult_pin" onclick="window.changeAdultPinFromAdmin()" style="background:rgba(16,185,129,0.15); border:1px solid #10B981; color:#10B981; border-radius:7px; padding:4px 10px; font-size:11.5px; font-weight:bold; cursor:pointer;">🔒 رمز العائلي (<span id="lbl_current_adult_pin">2000</span>)</button>
+                <button type="button" id="btn_change_adult_pin" onclick="window.changeAdultPinFromAdmin()" style="background:rgba(16,185,129,0.15); border:1px solid #10B981; color:#10B981; border-radius:7px; padding:4px 10px; font-size:11.5px; font-weight:bold; cursor:pointer;">🔒 رمز العائلي (<span id="lbl_current_adult_pin">—</span>)</button>
             </div>
             <button type="button" onclick="document.getElementById('codes_admin_modal').style.display='none'" style="background:rgba(239,68,68,0.2); border:1px solid #EF4444; color:#EF4444; border-radius:8px; width:30px; height:30px; font-weight:bold; cursor:pointer;">✕</button>
         </div>
@@ -7341,23 +7300,37 @@ input:-webkit-autofill:focus {
     };
 
     window.verifySavedAdminToken = async function(token, showWelcome) {
+        if (!token || token !== localStorage.getItem("albasem_admin_token")) return false;
+
         try {
             const res = await fetch(CODES_API + "/admin_login", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ token })
             });
-            const d = await res.json();
-            if (d && d.success) {
+            const data = await res.json();
+            if (token !== localStorage.getItem("albasem_admin_token")) return false;
+
+            if (res.ok && data?.success === true) {
                 sessionStorage.setItem("albasem_admin_session", "unlocked");
-                window.applyAccessMode({ is_admin: true, default_server: d.default_server });
+                window.applyAccessMode({ is_admin: true, default_server: data.default_server });
                 if (showWelcome) showToast("👑 تم فتح وضع الإدارة المحفوظ على جهازك!");
-                return;
+                return true;
             }
-        } catch (e) {}
+            if (res.status !== 401 && res.status !== 403 && !(res.ok && data?.success === false)) {
+                showToast("⚠️ تعذّر التحقق من جلسة الإدارة. جرّب مرة ثانية.");
+                return false;
+            }
+        } catch {
+            showToast("⚠️ تعذّر الاتصال بخادم تسجيل دخول الإدارة.");
+            return false;
+        }
+
         localStorage.removeItem("albasem_admin_token");
-        const modal = document.getElementById("admin_auth_modal");
-        if (modal) modal.style.display = "flex";
+        sessionStorage.removeItem("albasem_admin_session");
+        document.body.classList.remove("albasem-admin-mode");
+        window.openAdminLoginModal();
+        return false;
     };
 
     window.applyAccessMode = function(authData) {
@@ -7834,66 +7807,85 @@ window.submitAdminPasswordChange = async function() {
 
 <script>
 // === ADULT_PIN_MANAGER_START ===
-window.ADULT_PIN = localStorage.getItem("albasem_adult_pin") || "2000";
+(function() {
+    const adultPinUrl = VPS_BASE + "/api/codes/adult_pin";
+    let pinRequest = null;
 
-window.updateAdultPinBadgeUI = function(pinVal) {
-    window.ADULT_PIN = String(pinVal || "2000");
-    localStorage.setItem("albasem_adult_pin", window.ADULT_PIN);
-    const lbl = document.getElementById("lbl_current_adult_pin");
-    if (lbl) lbl.innerText = window.ADULT_PIN;
-};
-
-window.syncAdultPinFromServer = async function() {
-    window.updateAdultPinBadgeUI(window.ADULT_PIN);
-    try {
-        const res = await fetch("https://albasem-tv.duckdns.org/api/codes/adult_pin?_t=" + Date.now());
-        if (res.ok) {
-            const d = await res.json();
-            if (d && d.success && d.adult_pin) {
-                window.updateAdultPinBadgeUI(d.adult_pin);
-            }
-        }
-    } catch (e) {}
-};
-
-window.changeAdultPinFromAdmin = async function() {
-    const token = localStorage.getItem("albasem_admin_token");
-    if (!token) {
-        alert("🔒 يجب تسجيل الدخول للإدارة أولاً!");
-        return;
+    function readAdultPin(data) {
+        const value = data?.adult_pin;
+        return data?.success === true && (typeof value === "string" || Number.isInteger(value))
+            ? String(value).trim() || null
+            : null;
     }
-    const curPin = window.ADULT_PIN || localStorage.getItem("albasem_adult_pin") || "2000";
-    const newPin = prompt("🔒 الرمز الحالي للقفل العائلي هو: (" + curPin + ")\n\nأدخل الرمز الجديد للقفل العائلي:", curPin);
-    if (newPin === null) return;
-    const cleanPin = newPin.trim();
-    if (!cleanPin) return alert("⚠️ لا يمكن ترك الرمز فارغاً!");
 
-    // تحديث فوري على الزر وفي المتصفح
-    window.updateAdultPinBadgeUI(cleanPin);
+    function updateAdultPinBadge(pin) {
+        const label = document.getElementById("lbl_current_adult_pin");
+        if (label) label.textContent = pin || "—";
+    }
 
-    try {
-        const res = await fetch("https://albasem-tv.duckdns.org/api/codes/adult_pin", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ token: token, adult_pin: cleanPin })
-        });
-        if (res.ok) {
-            const d = await res.json();
-            if (d && d.success) {
-                window.updateAdultPinBadgeUI(d.adult_pin);
-                if (typeof showToast === "function") showToast("✅ تم تغيير رمز العائلي إلى (" + d.adult_pin + ") بنجاح!");
+    async function requestAdultPin() {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 7000);
+        try {
+            const response = await fetch(adultPinUrl, { cache: "no-store", signal: controller.signal });
+            return response.ok ? readAdultPin(await response.json()) : null;
+        } catch {
+            return null;
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    window.syncAdultPinFromServer = function() {
+        if (!pinRequest) {
+            pinRequest = requestAdultPin().then(pin => {
+                updateAdultPinBadge(pin);
+                return pin;
+            }).finally(() => { pinRequest = null; });
+        }
+        return pinRequest;
+    };
+
+    window.changeAdultPinFromAdmin = async function() {
+        const token = localStorage.getItem("albasem_admin_token");
+        if (!token) {
+            window.openAdminLoginModal();
+            return;
+        }
+
+        const button = document.getElementById("btn_change_adult_pin");
+        if (button?.disabled) return;
+        if (button) button.disabled = true;
+        try {
+            if (!await window.verifySavedAdminToken(token, false)) return;
+            const currentPin = await window.syncAdultPinFromServer();
+            if (localStorage.getItem("albasem_admin_token") !== token) return;
+            const input = prompt("🔒 أدخل الرمز الجديد للقفل العائلي:", currentPin || "");
+            if (input === null) return;
+            const newPin = input.trim();
+            if (!newPin) {
+                showToast("⚠️ أدخل رمزًا للقفل العائلي.");
                 return;
             }
-        }
-        if (typeof showToast === "function") showToast("✅ تم تحديث رمز العائلي إلى (" + cleanPin + ")!");
-    } catch (e) {
-        if (typeof showToast === "function") showToast("✅ تم حفظ رمز العائلي الجديد (" + cleanPin + ")!");
-    }
-};
 
-document.addEventListener("DOMContentLoaded", function() {
-    window.syncAdultPinFromServer();
-});
+            const response = await fetch(adultPinUrl, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ token, adult_pin: newPin })
+            });
+            const data = await response.json();
+            if (!response.ok || data?.success !== true) throw new Error("Family lock update failed");
+            const savedPin = readAdultPin(data);
+            if (savedPin) updateAdultPinBadge(savedPin);
+            else await window.syncAdultPinFromServer();
+            showToast("✅ تم تغيير رمز القفل العائلي.");
+        } catch {
+            showToast("❌ تعذّر حفظ رمز القفل العائلي عند السيرفر.");
+        } finally {
+            if (button) button.disabled = false;
+        }
+    };
+})();
 // === ADULT_PIN_MANAGER_END ===
 
 // === ALBASEM_HEARTBEAT_START ===
@@ -7934,9 +7926,12 @@ setTimeout(window.sendCustomerPing, 4000);
 
 const origOpenPlayerForPing = window.openWebPlayer;
 if (typeof origOpenPlayerForPing === "function") {
-    window.openWebPlayer = function(rawUrl, title) {
-        origOpenPlayerForPing(rawUrl, title);
-        setTimeout(window.sendCustomerPing, 1500);
+    let playerPingTimer;
+    window.openWebPlayer = function(rawUrl, title, itemType) {
+        if (!origOpenPlayerForPing(rawUrl, title, itemType)) return false;
+        clearTimeout(playerPingTimer);
+        playerPingTimer = setTimeout(window.sendCustomerPing, 1500);
+        return true;
     };
 }
 // === ALBASEM_HEARTBEAT_END ===
@@ -8107,7 +8102,9 @@ if (typeof origOpenPlayerForPing === "function") {
                     }
                     openSeriesModal(item);
                 } else {
-                    openWebPlayer(item.url, item.name);
+                    window.activePlaylist = list.filter(entry => entry.type !== "series");
+                    window.activePlayIndex = window.activePlaylist.indexOf(item);
+                    openWebPlayer(item.url, item.name, item.type);
                 }
             };
 
